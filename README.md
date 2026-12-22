@@ -7,6 +7,10 @@ They solve two problems:
 1. **Two agents use the same device.** One agent installs an app while the other one reads the screen. `emu` gives each agent its own device.
 2. **Screen reads are expensive.** A raw iOS accessibility dump can be more than 50,000 tokens. `ui tree` prints the same screen in a few hundred.
 
+![Demo: two agents on one simulator, where a tap opens the wrong screen, and then the same steps with one simulator for each agent](docs/demo.gif)
+
+This is a real recording on iOS simulators. A script plays both agents, and the waits are cut.
+
 ## Results
 
 ![Bar chart: a raw dump is 6,141 to 99,085 tokens for each screen, and ui tree is 257 to 473](docs/benchmark.svg)
