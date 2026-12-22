@@ -9,7 +9,7 @@ They solve two problems:
 
 ![Demo: two agents on one simulator, where a tap opens the wrong screen, and then the same steps with one simulator for each agent](docs/demo.gif)
 
-This is a real recording on iOS simulators. A script plays both agents, and the waits are cut.
+This is a real recording on iOS simulators. A script plays both agents. The orange marker is added in the edit, and the waits are cut.
 
 ## Results
 
