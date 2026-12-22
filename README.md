@@ -62,6 +62,23 @@ TextView "Brightness" @42,596 975x51
 | `EMU_LABEL` | The name that `emu list` shows. |
 | `EMU_LOCK_DIR` | The lock folder. The default is `~/.claude/emulators/locks`. |
 
+## Use it with an agent
+
+The repository is also a [Claude Code skill](SKILL.md). Clone it into your skills folder:
+
+```bash
+git clone https://github.com/guyshoham/emulease.git ~/.claude/skills/emulease
+```
+
+An agent can fail to load a skill, so also add the main rule to your `CLAUDE.md`:
+
+```
+Before any emulator or simulator command, load the emulease skill and lease a device.
+```
+
+Other agents can read `SKILL.md` too, but they must set `EMU_OWNER_PID` to a process that lives as long as the agent.
+Without it, the owner can be a short-lived shell, and the lease ends with it.
+
 ## How the lease works
 
 - A lease is a folder. `mkdir` is atomic, so only one process can create it.
