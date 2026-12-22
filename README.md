@@ -9,6 +9,8 @@ They solve two problems:
 
 ## Results
 
+![Bar chart: a raw dump is 6,141 to 99,085 tokens for each screen, and ui tree is 257 to 473](docs/benchmark.svg)
+
 One screen each, measured with `./bench` on an iOS 27.2 simulator and an API 37 emulator, in Hebrew.
 Tokens are estimates (bytes / 4).
 
@@ -67,9 +69,21 @@ TextView "Brightness" @42,596 975x51
 
 The first version took back a dead owner's lease with an atomic rename. That was not enough:
 
-1. Agents A and B both read the lease and see a dead owner.
-2. B renames the old lease and creates its own.
-3. A still acts on its old check. It renames B's new lease and creates its own.
+```mermaid
+sequenceDiagram
+    participant A as Agent A
+    participant L as Lease folder
+    participant B as Agent B
+    Note over L: Old owner is dead
+    A->>L: Read the owner
+    L-->>A: Dead
+    B->>L: Read the owner
+    L-->>B: Dead
+    B->>L: Rename the old lease, create a new one
+    Note over L: B owns the device
+    A->>L: Rename the lease, create a new one
+    Note over L: A owns it too
+```
 
 Now both agents have the same device. The rename was atomic, but the check before it was out of date.
 The fix puts the check and the takeover under one `flock`. In `emu-selfcheck`, 8 processes compete for one dead lease.
