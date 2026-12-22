@@ -24,17 +24,33 @@ ui.sh = lambda *cmd: json.dumps([node("Application", "Mail", 0,
     node("Group", "Item 10", 100, node("Button", "1", 100)),
     node("Button", "Title, Subtitle", 150, node("StaticText", "Title", 150)),
     node("Button", "Account\u200f, sign in, or skip", 200, node("StaticText", "sign in, or skip", 200)),
+    node("Button", None, 300), node("Group", None, 350), node("Button", None, 400, h=0),
     node("Button", "Below", 900), h=800)])
 rows = "\n".join(ui.tree_ios())
 assert 'Button "Mail"' in rows, "a button named like the app is kept"
 assert 'Button "1"' in rows, "a control whose label is part of its parent's label is kept"
 assert 'StaticText "Title"' not in rows, "text that repeats its parent is dropped"
 assert 'StaticText "sign in' not in rows, "commas and RTL marks do not hide a repeat"
+assert rows.count('Button ""') == 1 and "@0,300" in rows, "a visible control with no label is kept"
+assert 'Group ""' not in rows, "a container with no label is dropped"
 assert "Below" not in rows, "scrolled-off elements are dropped"
 
 XML = '<hierarchy><node text="Hi" bounds="[0,0][10,10]" class="a.Button" clickable="true"/></hierarchy>'
 ui.sh = lambda *cmd: XML if "cat" in " ".join(cmd) else ""
 assert ui.tree_android() == ['Button* "Hi" @0,0 10x10']
+
+tries = []
+
+
+def second_try(*cmd):  # the first dump fails, the next one works
+    if "dump" in " ".join(cmd):
+        tries.append(1)
+        return ""
+    return XML if len(tries) > 1 else ""
+
+
+ui.sh = second_try
+assert len(ui.tree_android()) == 1 and len(tries) == 2, "a failed dump is tried again"
 
 files = {"/sdcard/ui.xml": XML}  # the screen before
 

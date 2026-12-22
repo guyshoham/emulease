@@ -2,7 +2,8 @@
 """Lease Android emulators and iOS simulators, so parallel Claude sessions never share one.
 
   emu acquire android|ios [--wait]   lease a free device (boot or create one if needed); prints serial / UDID
-  emu release <serial|udid|name> [--stop]   free the lease (--stop also shuts the device down)
+  emu release <serial|udid|name> [--stop] [--force]   free your lease (--stop also shuts the device down,
+                                     --force frees the lease of another live owner)
   emu list                           every lease: device, serial, owner, since
 
 Owner = $EMU_OWNER_PID or $CLAUDE_PID (the Claude Code process), label = $EMU_LABEL or the session id.
@@ -97,11 +98,15 @@ def write(key, rec):
     os.replace(tmp, f"{LOCKS}/{key}/owner")
 
 
+def same(a, b):
+    return (a["pid"], a["start"]) == (b["pid"], b["start"])
+
+
 def unlock(key, owner):
     """Free the lock only if this owner still holds it."""
     with guard():
         o = read(key)
-        if o and (o["pid"], o["start"]) == (owner["pid"], owner["start"]):
+        if o and same(o, owner):
             shutil.rmtree(f"{LOCKS}/{key}", ignore_errors=True)
             return True
     return False
@@ -257,7 +262,7 @@ def acquire_ios(owner, wait):
 def acquire(plat, wait):
     owner = me()
     for r in leases():  # same owner asks again: give back its own device
-        if r["platform"] == plat and r["pid"] == owner["pid"] and r["start"] == owner["start"] and r["serial"]:
+        if r["platform"] == plat and same(r, owner) and r["serial"]:
             return r["serial"]
     if plat == "android":
         key, serial = acquire_android(owner, wait)
@@ -282,9 +287,11 @@ def acquire(plat, wait):
     return serial
 
 
-def release(target, stop):
+def release(target, stop, force=False):
     for r in leases():
         if target in (r["serial"], r["key"]):
+            if not force and alive(r) and not same(r, me()):
+                sys.exit(f"{target} belongs to {r['label']} (pid {r['pid']}); --force releases it anyway")
             if stop and r["serial"]:
                 if r["platform"] == "android":
                     sh(ADB, "-s", r["serial"], "emu", "kill", check=False)
@@ -313,7 +320,7 @@ def main(a):
     if a[:1] == ["acquire"] and len(a) >= 2 and a[1] in ("android", "ios"):
         print(acquire(a[1], "--wait" in a))
     elif a[:1] == ["release"] and len(a) >= 2:
-        release(a[1], "--stop" in a)
+        release(a[1], "--stop" in a, "--force" in a)
     elif a[:1] == ["list"]:
         list_leases()
     else:

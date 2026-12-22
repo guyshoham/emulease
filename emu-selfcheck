@@ -85,5 +85,24 @@ try:
 except subprocess.CalledProcessError:
     assert emu.read("SIM") is None, "failed iOS boot frees the lease"
 
+assert emu.try_lock("mine", B, "android")
+c = subprocess.Popen(["sleep", "60"])
+os.environ["EMU_OWNER_PID"] = str(c.pid)
+try:
+    emu.release("mine", False)
+except SystemExit:
+    pass
+assert emu.read("mine"), "another agent cannot release a live lease"
+emu.release("mine", False, force=True)
+assert emu.read("mine") is None, "--force releases it"
+assert emu.try_lock("mine", owner(c, "C"), "android")
+emu.release("mine", False)
+assert emu.read("mine") is None, "the owner releases its own lease"
+assert emu.try_lock("mine", owner(c, "C"), "android")
+c.kill(); c.wait()
+os.environ["EMU_OWNER_PID"] = str(b.pid)
+emu.release("mine", False)
+assert emu.read("mine") is None, "anyone can release a dead owner's lease"
+
 b.kill()
 print("emu self-check: all passed")

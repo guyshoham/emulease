@@ -98,7 +98,7 @@ The first version let up to 7 of them win. Now exactly 1 wins.
 
 ## Limits
 
-- `emu` has no access control. Any process can release any lease by name.
-- `ui tree` needs accessibility labels. It cannot show an iOS element that has no label.
-- `uiautomator` can fail on a screen that moves. `ui tree` then exits with an error, and `ui shot` is the alternative.
-- A cloned AVD stays on disk after its release, and `emu` uses it again.
+- `emu release` refuses to free the lease of another live owner, but `--force` overrides it. This prevents mistakes, not a hostile process.
+- `ui tree` shows only what the app gives to the accessibility system. A control with no label appears as `Button ""`.
+- `uiautomator` can fail on a screen that moves. `ui tree` tries 3 times and then exits with an error. `ui shot` is the alternative.
+- A cloned AVD stays on disk after its release, because `emu` uses it again. To delete one, run `avdmanager delete avd -n Pool_1`.

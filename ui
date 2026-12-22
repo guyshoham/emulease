@@ -39,6 +39,9 @@ def platform(arg):
     return "android" if any(l.endswith("device") for l in lines) else "ios"
 
 
+CONTROL = re.compile(r"Button|Link|Switch|CheckBox|Slider|Stepper|Text(Field|Area|View)|SearchField|Cell|Picker|Tab$")
+
+
 def plain(label):
     """Label without RTL marks, wrapped in separators so that only whole parts match."""
     return ", " + re.sub("[\u200e\u200f]", "", label) + ", "
@@ -58,7 +61,9 @@ def tree_ios():
         kind = n.get("type") or n.get("role") or ""
         # a text child that repeats its parent's label ("Title, Subtitle") adds nothing; a control always counts
         repeat = "StaticText" in kind and plain(label) in plain(parent)
-        if label and y + h > 0 and y < screen_h and not repeat:  # y: skip scrolled-off elements
+        # a control with no label still matters: an agent cannot tap what it does not see
+        show = label and not repeat or not label and w > 0 and h > 0 and CONTROL.search(kind)
+        if show and y + h > 0 and y < screen_h:  # y: skip scrolled-off elements
             out.append(f'{kind} "{label}" @{x},{y} {w}x{h}')
         for c in n.get("children") or []:
             walk(c, "" if "Application" in kind else label or parent)
@@ -71,9 +76,12 @@ def tree_ios():
 def tree_android():
     # /dev/tty dumps get killed on newer API levels, so go through a file
     # delete the old file first: a failed dump can exit 0, and the old screen would pass as the current one
-    sh("adb", "shell", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml")
-    xml = sh("adb", "exec-out", "cat /sdcard/ui.xml 2>/dev/null || true")
-    if not xml.startswith("<"):
+    for _ in range(3):  # a moving screen fails the dump; uiautomator itself waits for it to stop
+        sh("adb", "shell", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml")
+        xml = sh("adb", "exec-out", "cat /sdcard/ui.xml 2>/dev/null || true")
+        if xml.startswith("<"):
+            break
+    else:
         sys.exit("uiautomator could not read the screen (often an animation): try again, or use `ui shot`")
     root = ET.fromstring(xml)
     out = []
