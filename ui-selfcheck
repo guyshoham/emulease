@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Self-check for ui parsing. Uses canned tool output; touches no device."""
+import importlib.machinery, importlib.util, json, os
+
+
+def load(name):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+ui = load("ui")
+
+
+def node(kind, label, y, *children, h=40):
+    return {"type": kind, "AXLabel": label, "frame": {"x": 0, "y": y, "width": 100, "height": h}, "children": children}
+
+
+ui.booted_udid = lambda: "X"
+ui.sh = lambda *cmd: json.dumps([node("Application", "Mail", 0,
+    node("Button", "Mail", 50),
+    node("Group", "Item 10", 100, node("Button", "1", 100)),
+    node("Button", "Title, Subtitle", 150, node("StaticText", "Title", 150)),
+    node("Button", "Account\u200f, sign in, or skip", 200, node("StaticText", "sign in, or skip", 200)),
+    node("Button", "Below", 900), h=800)])
+rows = "\n".join(ui.tree_ios())
+assert 'Button "Mail"' in rows, "a button named like the app is kept"
+assert 'Button "1"' in rows, "a control whose label is part of its parent's label is kept"
+assert 'StaticText "Title"' not in rows, "text that repeats its parent is dropped"
+assert 'StaticText "sign in' not in rows, "commas and RTL marks do not hide a repeat"
+assert "Below" not in rows, "scrolled-off elements are dropped"
+
+XML = '<hierarchy><node text="Hi" bounds="[0,0][10,10]" class="a.Button" clickable="true"/></hierarchy>'
+ui.sh = lambda *cmd: XML if "cat" in " ".join(cmd) else ""
+assert ui.tree_android() == ['Button* "Hi" @0,0 10x10']
+
+files = {"/sdcard/ui.xml": XML}  # the screen before
+
+
+def failed_dump(*cmd):  # a dump that fails and still exits 0
+    line = " ".join(cmd)
+    if "rm -f" in line:
+        files.clear()
+    return files.get("/sdcard/ui.xml", "") if "cat" in line else ""
+
+
+ui.sh = failed_dump
+try:
+    got = ui.tree_android()
+except SystemExit:
+    got = None
+assert got is None, "a failed dump is an error, not the old screen"
+
+print("ui self-check: all passed")

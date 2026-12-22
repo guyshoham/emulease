@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Lease Android emulators and iOS simulators, so parallel Claude sessions never share one.
+
+  emu acquire android|ios [--wait]   lease a free device (boot or create one if needed); prints serial / UDID
+  emu release <serial|udid|name> [--stop]   free the lease (--stop also shuts the device down)
+  emu list                           every lease: device, serial, owner, since
+
+Owner = $EMU_OWNER_PID or $CLAUDE_PID (the Claude Code process), label = $EMU_LABEL or the session id.
+A lease whose owner process is gone is taken back on the next acquire or list.
+Locks: ~/.claude/emulators/locks/<avd-or-udid>/ (mkdir is the atomic step).
+Real phones (adb over USB or wireless) are never in the pool.
+New Android devices are clones of the AVD $EMU_BASE_AVD (default Medium_Phone_API_37.0).
+macOS only (APFS clones, simctl).
+"""
+import contextlib, fcntl, json, os, re, shutil, subprocess, sys, time
+
+HOME = os.path.expanduser("~")
+LOCKS = os.environ.get("EMU_LOCK_DIR", f"{HOME}/.claude/emulators/locks")
+MANAGED = f"{LOCKS}/../managed"  # devices emu booted: free to reuse while they run unleased
+AVD_DIR = f"{HOME}/.android/avd"
+BASE_AVD = os.environ.get("EMU_BASE_AVD", "Medium_Phone_API_37.0")
+SDK = os.environ.get("ANDROID_HOME", f"{HOME}/Library/Android/sdk")
+ADB = shutil.which("adb") or f"{SDK}/platform-tools/adb"
+EMULATOR = f"{SDK}/emulator/emulator"
+
+
+def sh(*cmd, check=True):
+    return subprocess.run(cmd, capture_output=True, text=True, check=check).stdout
+
+
+def log(msg):
+    print(msg, file=sys.stderr)
+
+
+# ---------- owner + locks ----------
+
+def start_time(pid):
+    return sh("ps", "-o", "lstart=", "-p", str(pid), check=False).strip()
+
+
+def me():
+    pid = int(os.environ.get("EMU_OWNER_PID") or os.environ.get("CLAUDE_PID") or os.getppid())
+    label = os.environ.get("EMU_LABEL") or os.environ.get("CLAUDE_CODE_HOST_SESSION_ID") \
+        or os.environ.get("CLAUDE_CODE_SESSION_ID") or "shell"
+    return {"pid": pid, "start": start_time(pid), "label": label}
+
+
+def read(key):
+    try:
+        with open(f"{LOCKS}/{key}/owner") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def alive(o):
+    # start time guards against PID reuse after the owner died
+    return bool(o) and start_time(o["pid"]) == o["start"] != ""
+
+
+@contextlib.contextmanager
+def guard():
+    """One process at a time may judge an owner dead and remove its lock. Not reentrant."""
+    os.makedirs(LOCKS, exist_ok=True)
+    with open(f"{LOCKS}/.guard.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def try_lock(key, owner, plat):
+    with guard():
+        return take(key, owner, plat)
+
+
+def take(key, owner, plat):
+    path = f"{LOCKS}/{key}"
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        o = read(key)
+        if o is None and time.time() - os.path.getmtime(path) < 10:
+            return False  # an acquirer died, or runs an older emu, between mkdir and writing owner
+        if alive(o):
+            return False
+        shutil.rmtree(path)
+        os.mkdir(path)
+        log(f"took back {key} from dead owner {o and o['label']}")
+    rec = dict(owner, key=key, platform=plat, since=time.strftime("%Y-%m-%d %H:%M:%S"), serial="")
+    write(key, rec)
+    return True
+
+
+def write(key, rec):
+    tmp = f"{LOCKS}/{key}/owner.tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, f"{LOCKS}/{key}/owner")
+
+
+def unlock(key, owner):
+    """Free the lock only if this owner still holds it."""
+    with guard():
+        o = read(key)
+        if o and (o["pid"], o["start"]) == (owner["pid"], owner["start"]):
+            shutil.rmtree(f"{LOCKS}/{key}", ignore_errors=True)
+            return True
+    return False
+
+
+def leases():
+    if not os.path.isdir(LOCKS):
+        return []
+    return [r for k in sorted(os.listdir(LOCKS)) if (r := read(k))]
+
+
+# ---------- android ----------
+
+def running_emulators():
+    """{avd name: serial} for emulators only; real phones never match emulator-NNNN."""
+    out = {}
+    for line in sh(ADB, "devices", check=False).splitlines()[1:]:
+        serial = line.split("\t")[0]
+        if re.fullmatch(r"emulator-\d+", serial):
+            name = sh(ADB, "-s", serial, "emu", "avd", "name", check=False).splitlines()
+            if name:
+                out[name[0].strip()] = serial
+    return out
+
+
+def avd_ini(name, field):
+    try:
+        with open(f"{AVD_DIR}/{name}.ini") as f:
+            return re.search(rf"^{field}=(.*)$", f.read(), re.M).group(1)
+    except (OSError, AttributeError):
+        return None
+
+
+def android_pool():
+    t = avd_ini(BASE_AVD, "target")
+    if t is None:
+        sys.exit(f"no AVD named {BASE_AVD} in {AVD_DIR}: set EMU_BASE_AVD to one from `emulator -list-avds`")
+    names = [f[:-4] for f in os.listdir(AVD_DIR) if f.endswith(".ini")]
+    # same system image as the base phone: skips TV and other device types
+    return [BASE_AVD] + sorted(n for n in names if n != BASE_AVD and avd_ini(n, "target") == t)
+
+
+def clone_avd(name):
+    n = name.split("_")[1]
+    src, dst = avd_ini(BASE_AVD, "path"), f"{AVD_DIR}/{name}.avd"
+    log(f"cloning {src} -> {dst} (APFS clone)")
+    sh("cp", "-c", "-R", src, dst)
+    cfg = f"{dst}/config.ini"
+    with open(cfg) as f:
+        text = f.read()
+    text = re.sub(r"^AvdId=.*$", f"AvdId={name}", text, flags=re.M)
+    text = re.sub(r"^avd\.ini\.displayname=.*$", f"avd.ini.displayname=Pool {n}", text, flags=re.M)
+    with open(cfg, "w") as f:
+        f.write(text)
+    for root, _, files in os.walk(dst):
+        for fn in files:
+            if fn.endswith(".lock"):
+                os.remove(os.path.join(root, fn))
+    for fn in ("hardware-qemu.ini", "emu-launch-params.txt"):  # name the base AVD; rebuilt at boot
+        if os.path.exists(f"{dst}/{fn}"):
+            os.remove(f"{dst}/{fn}")
+    with open(f"{AVD_DIR}/{name}.ini", "w") as f:
+        f.write(f"avd.ini.encoding=UTF-8\npath={dst}\npath.rel=avd/{name}.avd\ntarget={avd_ini(BASE_AVD, 'target')}\n")
+    return name
+
+
+def port_free(p):
+    return subprocess.run(["lsof", "-nP", f"-iTCP:{p}"], capture_output=True).returncode != 0
+
+
+def boot_android(name):
+    os.makedirs(f"{HOME}/.claude/emulators", exist_ok=True)
+    logf = open(f"{HOME}/.claude/emulators/{name}.log", "w")
+    # hold the boot lock until the new emulator binds its port, so two boots never pick the same port
+    with open(f"{LOCKS}/.boot.lock", "w") as bl:
+        fcntl.flock(bl, fcntl.LOCK_EX)
+        taken = {int(s.split("-")[1]) for s in running_emulators().values()}
+        port = next(p for p in range(5554, 5684, 2) if p not in taken and port_free(p) and port_free(p + 1))
+        serial = f"emulator-{port}"
+        log(f"booting {name} on {serial}")
+        proc = subprocess.Popen([EMULATOR, "-avd", name, "-port", str(port), "-no-snapshot-save", "-no-boot-anim",
+                                 "-crash-report-mode", "never"],
+                                stdout=logf, stderr=logf, start_new_session=True)
+        for _ in range(60):
+            if not port_free(port) or proc.poll() is not None:
+                break
+            time.sleep(1)
+    deadline = time.time() + 300
+    while time.time() < deadline and proc.poll() is None:
+        if sh(ADB, "-s", serial, "shell", "getprop", "sys.boot_completed", check=False).strip() == "1" \
+                and sh(ADB, "-s", serial, "emu", "avd", "name", check=False).split("\n")[0].strip() == name:
+            return serial
+        time.sleep(3)
+    if proc.poll() is not None:
+        sys.exit(f"{name} emulator exited, see ~/.claude/emulators/{name}.log")
+    proc.terminate()  # else it runs on with no lease and emu never reuses it
+    sys.exit(f"{name} did not boot in 5 min, see ~/.claude/emulators/{name}.log")
+
+
+def acquire_android(owner, wait):
+    while True:
+        running = running_emulators()
+        for name in android_pool():
+            # a running AVD with no lock belongs to someone who did not use emu: leave it alone
+            if name in running and not os.path.isdir(f"{LOCKS}/{name}") and not os.path.exists(f"{MANAGED}/{name}"):
+                continue
+            if try_lock(name, owner, "android"):
+                return name, running.get(name)
+        if not wait:
+            n = 1  # lock the new name first, so two cloners never pick the same one
+            while os.path.exists(f"{AVD_DIR}/Pool_{n}.ini") or not try_lock(f"Pool_{n}", owner, "android"):
+                n += 1
+            try:
+                clone_avd(f"Pool_{n}")
+            except BaseException:
+                unlock(f"Pool_{n}", owner)
+                raise
+            return f"Pool_{n}", None
+        log("all Android devices are leased, waiting...")
+        time.sleep(10)
+
+
+# ---------- ios ----------
+
+def sims():
+    data = json.loads(sh("xcrun", "simctl", "list", "devices", "available", "-j"))
+    return [d | {"runtime": rt} for rt, ds in data["devices"].items() if "iOS" in rt
+            for d in ds if d["name"].startswith("iPhone") and "Duo" not in d["name"]]
+
+
+def acquire_ios(owner, wait):
+    while True:
+        for d in sims():
+            if d["state"] == "Booted" and not os.path.isdir(f"{LOCKS}/{d['udid']}") \
+                    and not os.path.exists(f"{MANAGED}/{d['udid']}"):
+                continue  # booted outside emu: someone else's
+            if try_lock(d["udid"], owner, "ios"):
+                return d["udid"], d
+        if not wait:
+            base = sims()[0]
+            n = sum(d["name"].startswith("Pool iPhone") for d in sims()) + 1
+            udid = sh("xcrun", "simctl", "create", f"Pool iPhone {n}", base["deviceTypeIdentifier"],
+                      base["runtime"]).strip()
+            log(f"created simulator Pool iPhone {n}")
+            if try_lock(udid, owner, "ios"):
+                return udid, {"udid": udid, "state": "Shutdown", "name": f"Pool iPhone {n}"}
+        log("all iOS simulators are leased, waiting...")
+        time.sleep(10)
+
+
+# ---------- commands ----------
+
+def acquire(plat, wait):
+    owner = me()
+    for r in leases():  # same owner asks again: give back its own device
+        if r["platform"] == plat and r["pid"] == owner["pid"] and r["start"] == owner["start"] and r["serial"]:
+            return r["serial"]
+    if plat == "android":
+        key, serial = acquire_android(owner, wait)
+    else:
+        key, d = acquire_ios(owner, wait)
+        serial = key
+    try:
+        if plat == "android":
+            serial = serial or boot_android(key)
+        else:
+            if d["state"] != "Booted":
+                sh("xcrun", "simctl", "boot", key, check=False)
+            sh("xcrun", "simctl", "bootstatus", key, "-b")
+    except BaseException:
+        unlock(key, owner)
+        raise
+    os.makedirs(MANAGED, exist_ok=True)
+    open(f"{MANAGED}/{key}", "w").close()
+    rec = read(key)
+    rec["serial"] = serial
+    write(key, rec)
+    return serial
+
+
+def release(target, stop):
+    for r in leases():
+        if target in (r["serial"], r["key"]):
+            if stop and r["serial"]:
+                if r["platform"] == "android":
+                    sh(ADB, "-s", r["serial"], "emu", "kill", check=False)
+                else:
+                    sh("xcrun", "simctl", "shutdown", r["serial"], check=False)
+                if os.path.exists(f"{MANAGED}/{r['key']}"):
+                    os.remove(f"{MANAGED}/{r['key']}")
+            unlock(r["key"], r)
+            print(f"released {r['key']} ({r['serial']})")
+            return
+    sys.exit(f"no lease for {target}")
+
+
+def list_leases():
+    rows = []
+    for r in leases():
+        if not alive(r):
+            if unlock(r["key"], r):
+                log(f"took back {r['key']} from dead owner {r['label']}")
+            continue
+        rows.append(f"{r['platform']:8} {r['key']:24} {r['serial']:38} {r['label']} pid {r['pid']} since {r['since']}")
+    print("\n".join(rows) or "no leases")
+
+
+def main(a):
+    if a[:1] == ["acquire"] and len(a) >= 2 and a[1] in ("android", "ios"):
+        print(acquire(a[1], "--wait" in a))
+    elif a[:1] == ["release"] and len(a) >= 2:
+        release(a[1], "--stop" in a)
+    elif a[:1] == ["list"]:
+        list_leases()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

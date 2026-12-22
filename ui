@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Token-cheap device UI reads for agents.
+
+  ui tree [ios|android]          compact on-screen element list (iOS: points, Android: pixels)
+  ui shot [ios|android] [px]     small JPEG of the screen, long side = px (default 1000); prints its path
+
+Device: $ANDROID_SERIAL (adb reads it) / $IOS_UDID, as `emu acquire` gives them. Set one when more than one device runs.
+Platform defaults to android when ANDROID_SERIAL is set or `adb devices` lists one, else ios.
+Taps stay with the native tools: `axe tap -x X -y Y --udid $IOS_UDID` / `adb -s $ANDROID_SERIAL shell input tap X Y`.
+"""
+import json, os, re, shutil, subprocess, sys, tempfile
+import xml.etree.ElementTree as ET
+
+
+def sh(*cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:  # e.g. adb "more than one device": tell the caller to set ANDROID_SERIAL
+        sys.exit(f"{' '.join(cmd[:3])}: {(r.stderr or r.stdout).strip()}")
+    return r.stdout
+
+
+def booted_udid():
+    if os.environ.get("IOS_UDID"):
+        return os.environ["IOS_UDID"]
+    m = re.search(r"\(([0-9A-F-]{36})\) \(Booted\)", sh("xcrun", "simctl", "list", "devices", "booted"))
+    if not m:
+        sys.exit("no booted iOS simulator")
+    return m.group(1)
+
+
+def platform(arg):
+    if arg in ("ios", "android"):
+        return arg
+    if os.environ.get("ANDROID_SERIAL"):
+        return "android"
+    if os.environ.get("IOS_UDID"):
+        return "ios"
+    lines = sh("adb", "devices").strip().splitlines()[1:] if shutil.which("adb") else []
+    return "android" if any(l.endswith("device") for l in lines) else "ios"
+
+
+def plain(label):
+    """Label without RTL marks, wrapped in separators so that only whole parts match."""
+    return ", " + re.sub("[\u200e\u200f]", "", label) + ", "
+
+
+def tree_ios():
+    nodes = json.loads(sh("axe", "describe-ui", "--udid", booted_udid()))
+    out, screen_h = [], None
+
+    def walk(n, parent=""):
+        nonlocal screen_h
+        f = n.get("frame") or {}
+        x, y, w, h = (int(f.get(k, 0)) for k in ("x", "y", "width", "height"))
+        if screen_h is None:
+            screen_h = h  # first node is the Application frame
+        label = n.get("AXLabel") or n.get("AXValue") or ""
+        kind = n.get("type") or n.get("role") or ""
+        # a text child that repeats its parent's label ("Title, Subtitle") adds nothing; a control always counts
+        repeat = "StaticText" in kind and plain(label) in plain(parent)
+        if label and y + h > 0 and y < screen_h and not repeat:  # y: skip scrolled-off elements
+            out.append(f'{kind} "{label}" @{x},{y} {w}x{h}')
+        for c in n.get("children") or []:
+            walk(c, "" if "Application" in kind else label or parent)
+
+    for n in nodes if isinstance(nodes, list) else [nodes]:
+        walk(n)
+    return out
+
+
+def tree_android():
+    # /dev/tty dumps get killed on newer API levels, so go through a file
+    # delete the old file first: a failed dump can exit 0, and the old screen would pass as the current one
+    sh("adb", "shell", "rm -f /sdcard/ui.xml; uiautomator dump /sdcard/ui.xml")
+    xml = sh("adb", "exec-out", "cat /sdcard/ui.xml 2>/dev/null || true")
+    if not xml.startswith("<"):
+        sys.exit("uiautomator could not read the screen (often an animation): try again, or use `ui shot`")
+    root = ET.fromstring(xml)
+    out = []
+    for n in root.iter("node"):
+        label = n.get("text") or n.get("content-desc") or ""
+        tap = n.get("clickable") == "true"
+        if not (label or tap):
+            continue
+        x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        cls = n.get("class", "").rsplit(".", 1)[-1]
+        out.append(f'{cls}{"*" if tap else ""} "{label}" @{x1},{y1} {x2-x1}x{y2-y1}')
+    return out
+
+
+def shot(plat, px):
+    d = tempfile.mkdtemp(prefix="ui-")
+    png, jpg = os.path.join(d, "s.png"), os.path.join(d, "s.jpg")
+    if plat == "ios":
+        sh("xcrun", "simctl", "io", booted_udid(), "screenshot", png)
+    else:
+        with open(png, "wb") as fh:
+            subprocess.run(["adb", "exec-out", "screencap", "-p"], stdout=fh, check=True)
+    sh("sips", "-Z", str(px), "-s", "format", "jpeg", "-s", "formatOptions", "60", png, "--out", jpg)
+    return jpg
+
+
+def main(a):
+    if not a or a[0] not in ("tree", "shot"):
+        sys.exit(__doc__)
+    rest = a[1:]
+    plat = platform(rest[0] if rest else None)
+    if rest and rest[0] in ("ios", "android"):
+        rest = rest[1:]
+    if a[0] == "tree":
+        print("\n".join(tree_ios() if plat == "ios" else tree_android()))
+    else:
+        print(shot(plat, int(rest[0]) if rest else 1000))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Self-check for emu lock logic. Uses a temp lock dir; touches no device."""
+import importlib.machinery, importlib.util, os, subprocess, tempfile, time
+
+os.environ["EMU_LOCK_DIR"] = tempfile.mkdtemp(prefix="emu-check-")
+path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emu")
+loader = importlib.machinery.SourceFileLoader("emu", path)
+spec = importlib.util.spec_from_loader("emu", loader)
+emu = importlib.util.module_from_spec(spec)
+loader.exec_module(emu)
+
+
+def owner(proc, label):
+    return {"pid": proc.pid, "start": emu.start_time(proc.pid), "label": label}
+
+
+a = subprocess.Popen(["sleep", "60"])
+b = subprocess.Popen(["sleep", "60"])
+A, B = owner(a, "A"), owner(b, "B")
+
+assert emu.try_lock("dev1", A, "android"), "A gets a free device"
+assert not emu.try_lock("dev1", B, "android"), "B cannot take a device A holds"
+assert emu.try_lock("dev2", B, "android"), "B gets another device"
+assert {r["label"] for r in emu.leases()} == {"A", "B"}, "list shows both owners"
+
+a.kill(); a.wait()
+assert not emu.alive(A), "dead owner detected"
+assert emu.try_lock("dev1", B, "android"), "dead owner's lock is taken back"
+assert emu.read("dev1")["label"] == "B"
+
+fake = dict(B, start="Mon Jan  1 00:00:00 2001")  # same PID, other start time: PID reuse
+assert not emu.alive(fake), "reused PID is not a live owner"
+
+os.mkdir(f"{emu.LOCKS}/half")  # an acquirer between mkdir and owner write
+assert not emu.try_lock("half", A, "android"), "fresh half-written lock is respected"
+old = time.time() - 60
+os.utime(f"{emu.LOCKS}/half", (old, old))
+assert emu.try_lock("half", B, "android"), "old half-written lock is taken back"
+
+assert not emu.unlock("dev2", A), "only the holder can free a lock"
+emu.unlock("dev2", B)
+assert "dev2" not in {r["key"] for r in emu.leases()}, "release frees the lock"
+
+rec = emu.read("dev1"); rec["serial"] = "emulator-5999"; emu.write("dev1", rec)
+os.environ["EMU_OWNER_PID"] = str(b.pid)
+assert emu.acquire("android", False) == "emulator-5999", "same owner asking again gets its own device"
+
+# many processes take over one dead owner's lock at once: exactly one may win
+real_alive = emu.alive
+
+
+def slow_alive(o):
+    r = real_alive(o)
+    time.sleep(0.05 * (os.getpid() % 4))  # widen the gap between the check and the takeover
+    return r
+
+
+for i in range(5):
+    dead = subprocess.Popen(["sleep", "60"])
+    assert emu.try_lock(f"race{i}", owner(dead, "dead"), "android")
+    dead.kill(); dead.wait()
+    kids = []
+    for _ in range(8):
+        pid = os.fork()
+        if pid == 0:
+            emu.alive, emu.log = slow_alive, lambda m: None
+            won = emu.try_lock(f"race{i}", B, "android")
+            os._exit(0 if won else 1)
+        kids.append(pid)
+    wins = sum(os.waitpid(k, 0)[1] == 0 for k in kids)
+    assert wins == 1, f"{wins} processes got the same device"
+
+
+def no_boot(*cmd, check=True):
+    if "bootstatus" in cmd:
+        raise subprocess.CalledProcessError(1, cmd)
+    return real_sh(*cmd, check=check) if cmd[0] == "ps" else ""
+
+
+real_sh, emu.sh = emu.sh, no_boot
+emu.sims = lambda: [{"udid": "SIM", "state": "Shutdown", "name": "iPhone"}]
+try:
+    emu.acquire("ios", False)
+    raise SystemExit("a failed boot must raise")
+except subprocess.CalledProcessError:
+    assert emu.read("SIM") is None, "failed iOS boot frees the lease"
+
+b.kill()
+print("emu self-check: all passed")

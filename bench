@@ -1,0 +1,14 @@
+#!/bin/sh
+# Compare the size of the raw accessibility dump with `ui tree` for the screen that is open now.
+# Usage: bench ios|android   (set IOS_UDID or ANDROID_SERIAL first). Tokens are estimates: bytes / 4.
+set -eu
+plat=${1:-}
+here=$(cd "$(dirname "$0")" && pwd)
+tree=$("$here/ui" tree "$plat")
+case "$plat" in
+  ios) raw=$(axe describe-ui --udid "$IOS_UDID") ;;
+  android) raw=$(adb -s "$ANDROID_SERIAL" exec-out cat /sdcard/ui.xml) ;;  # the dump that ui tree just read
+  *) echo "usage: bench ios|android" >&2; exit 1 ;;
+esac
+tokens() { echo $(($(printf %s "$1" | wc -c) / 4)); }
+echo "raw $(tokens "$raw")  ui-tree $(tokens "$tree")"
