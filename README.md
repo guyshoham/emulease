@@ -1,4 +1,4 @@
-# agent-device-tools
+# emulease
 
 Small command line tools that let several AI coding agents use Android emulators and iOS simulators on one Mac.
 
