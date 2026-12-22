@@ -43,8 +43,11 @@ There are no Python packages to install.
 export ANDROID_SERIAL=$(./emu acquire android)   # boots a device, or clones one if all are in use
 ./ui tree android
 ./ui shot android                                # small JPEG, prints its path
+./emu list                                       # who holds each device
 ./emu release "$ANDROID_SERIAL" --stop
 ```
+
+`emu acquire` creates a new device if all are in use. To wait for a free one, add `--wait`.
 
 For iOS, use `export IOS_UDID=$(./emu acquire ios)` and `ui tree ios`.
 
